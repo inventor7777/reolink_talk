@@ -1,9 +1,9 @@
 {
   "domain": "reolink_talk",
   "name": "Reolink Talk (Two-Way Audio)",
-  "codeowners": ["@magicx78", "@joeblack2k", "@XHyperDEVX"],
+  "codeowners": ["@magicx78", "@joeblack2k"],
   "config_flow": true,
-  "dependencies": ["reolink"],
+  "dependencies": ["media_source", "reolink"],
   "documentation": "https://github.com/magicx78/reolink_talk",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/magicx78/reolink_talk/issues",

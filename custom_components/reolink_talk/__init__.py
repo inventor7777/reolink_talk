@@ -58,11 +58,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             },
         )
 
-    # Best-effort: remove legacy entities at startup so they don't re-appear in UI.
-    removed = _remove_old_webrtc_entities(hass)
-    if removed:
-        _LOGGER.info("Removed %s legacy webrtc media_player entities", removed)
-
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 

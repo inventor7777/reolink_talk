@@ -7,11 +7,9 @@ import struct
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Final
-from urllib.parse import urlparse
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.network import get_url
 
 from .util import ensure_bytes
 
@@ -225,33 +223,7 @@ def talk_binary_payload(
 
 async def fetch_bytes(hass: HomeAssistant, url: str) -> bytes:
     session = async_get_clientsession(hass)
-    fetch_url = url
-    # If it's a Home Assistant local URL (TTS/media proxy), we need to sign it,
-    # because we are fetching server-side (no browser cookies / auth headers).
-    try:
-        parsed = urlparse(url)
-        if url.startswith("/"):
-            path_q = url
-        elif parsed.scheme in ("http", "https"):
-            path_q = parsed.path + (("?" + parsed.query) if parsed.query else "")
-            base = get_url(hass, allow_internal=True)
-            base_netloc = urlparse(base).netloc
-            if parsed.netloc != base_netloc:
-                path_q = ""
-        else:
-            path_q = ""
-
-        if path_q:
-            from homeassistant.components.http.auth import async_sign_path
-
-            base = get_url(hass, allow_internal=True)
-            signed = async_sign_path(hass, path_q)
-            fetch_url = f"{base}{signed}"
-    except Exception:
-        # Best-effort; fall back to raw URL.
-        pass
-
-    async with session.get(fetch_url, allow_redirects=True) as resp:
+    async with session.get(url, allow_redirects=True) as resp:
         resp.raise_for_status()
         return await resp.read()
 
@@ -655,16 +627,8 @@ async def send_talk_binary(
             await send_without_wait(packet, cmd_id)
             return
 
-        # Compatibility with an intermediate reolink_aio connection layout.
-        connection_mutex = getattr(connection, "_mutex", None)
-        connection_write = getattr(connection, "_write", None)
-        if connection_mutex is None or not callable(connection_write):
-            raise RuntimeError("Unsupported reolink_aio connection layout for talk audio")
-        full_mess_id = int.from_bytes(
-            int(ch_id).to_bytes(1, "little") + int(bc._mess_id).to_bytes(3, "little"), "little"
-        )
-        async with connection_mutex:
-            connection_write(packet, cmd_id, full_mess_id)
+        full_mess_id = ch_id | (bc._mess_id << 8)
+        await connection.send(packet, cmd_id, full_mess_id, channel)
         return
 
     # Older reolink_aio exposed the transport directly on Baichuan.

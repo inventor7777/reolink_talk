@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from dataclasses import dataclass
 
 from homeassistant.components.media_player import (
@@ -17,7 +16,6 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import CONF_CHANNEL, CONF_REOLINK_ENTRY_IDS, DEFAULT_CHANNEL, DOMAIN
 from .talk import ffmpeg_to_pcm_s16le, fetch_bytes, ima_adpcm_encode_dvi_blocks, parse_talk_ability, talk_playback
-from .util import parse_local_media_source_id
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -113,6 +111,7 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
         # Creating and logging into a new Host for every short announcement was
         # a significant part of the audible start delay.
         self._talk_host = None
+        self._unloading = False
 
     async def async_added_to_hass(self) -> None:
         # Lightweight, best-effort probe to decide if the camera supports talk.
@@ -136,14 +135,15 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
 
     async def async_will_remove_from_hass(self) -> None:
         """Cancel playback and release the warm Baichuan session on unload."""
-        if self._cancel_playback is not None:
-            self._cancel_playback.set()
-        host, self._talk_host = self._talk_host, None
-        if host is not None:
-            try:
-                await host.logout()
-            except Exception:  # best-effort cleanup during shutdown
-                pass
+        self._unloading = True
+        await self.async_media_stop()
+        async with self._lock:
+            host, self._talk_host = self._talk_host, None
+            if host is not None:
+                try:
+                    await host.logout()
+                except Exception:  # best-effort cleanup during shutdown
+                    pass
 
     async def async_browse_media(self, media_content_type=None, media_content_id=None):
         """Expose the standard HA media-source tree (includes TTS providers)."""
@@ -196,28 +196,21 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
 
     async def async_play_media(self, media_type: str, media_id: str, **kwargs) -> None:
         """Play an announcement and return after its realtime stream completes."""
-        # A newly requested announcement replaces an active one. The active
-        # call remains awaited until its stream is stopped and cleaned up.
-        if self._cancel_playback is not None:
-            self._cancel_playback.set()
-
         async with self._lock:
+            if self._unloading:
+                return
             cancel = asyncio.Event()
             self._cancel_playback = cancel
             try:
                 self._attr_state = MediaPlayerState.PLAYING
                 self.async_write_ha_state()
-                media_bytes = await self._resolve_media_bytes(media_type, media_id)
+                media_bytes = await self._resolve_media_bytes(media_id)
                 if not cancel.is_set():
                     await self._play_bytes(media_bytes, cancel=cancel)
-            except Exception:
-                _LOGGER.exception("play_media failed for %s (media_id=%s)", self.entity_id, media_id)
-                raise
             finally:
-                if self._cancel_playback is cancel:
-                    self._cancel_playback = None
-                    self._attr_state = MediaPlayerState.IDLE
-                    self.async_write_ha_state()
+                self._cancel_playback = None
+                self._attr_state = MediaPlayerState.IDLE
+                self.async_write_ha_state()
 
     async def async_media_stop(self) -> None:
         """Abort a running announcement.
@@ -244,50 +237,18 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
         """
         _LOGGER.debug("media_play on %s: nothing to resume, ignoring", self.entity_id)
 
-    async def _resolve_media_bytes(self, media_type: str, media_id: str) -> bytes:
-        """Return media bytes for play_media.
-
-        We handle local media-source items ourselves because HA's local_source
-        identifier parsing can vary per version/config, and we want this
-        integration to be resilient.
-        """
+    async def _resolve_media_bytes(self, media_id: str) -> bytes:
+        """Resolve media and read local files directly when HA provides a path."""
         from homeassistant.components.media_player import async_process_play_media_url
-        from homeassistant.components.media_source import async_resolve_media
+        from homeassistant.components.media_source import async_resolve_media, is_media_source_id
 
-        # 1) Local media source (Home Assistant `media_dirs`). A URI such as
-        # `media-source://media_source/local/doorbell.mp3` means directory ID
-        # `local`, relative path `doorbell.mp3`. Do not strip the directory ID:
-        # doing so was the reason this standard Home Assistant URI required an
-        # incorrect additional `/local` in this integration.
-        local_item = parse_local_media_source_id(media_id)
-        if local_item is not None:
-            dir_id, rel_path = local_item
-            try:
-                base_dir = self.hass.config.media_dirs[dir_id]
-            except (AttributeError, KeyError) as err:
-                raise ValueError(f"Unknown local media dir_id={dir_id!r} in {media_id!r}") from err
+        if is_media_source_id(media_id):
+            media = await async_resolve_media(self.hass, media_id, self.entity_id)
+            if (path := getattr(media, "path", None)) is not None:
+                return await self.hass.async_add_executor_job(path.read_bytes)
+            media_id = media.url
 
-            # Prevent path traversal.
-            base_dir = os.path.abspath(str(base_dir))
-            abs_path = os.path.abspath(os.path.join(base_dir, rel_path))
-            if not abs_path.startswith(base_dir + os.sep) and abs_path != base_dir:
-                raise ValueError("Invalid media path")
-
-            def _read() -> bytes:
-                with open(abs_path, "rb") as f:
-                    return f.read()
-
-            return await self.hass.async_add_executor_job(_read)
-
-        # 2) Other media sources: ask HA to resolve to a URL.
-        if media_id.startswith("media-source://"):
-            resolved = await async_resolve_media(self.hass, media_id, media_type)
-            media_url = resolved.url
-        else:
-            media_url = media_id
-
-        media_url = async_process_play_media_url(self.hass, media_url)
-        return await fetch_bytes(self.hass, media_url)
+        return await fetch_bytes(self.hass, async_process_play_media_url(self.hass, media_id))
 
     def _get_talk_host(self):
         """Return the persistent Host used for all talk sessions."""
@@ -335,7 +296,7 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
         pcm = await ffmpeg_to_pcm_s16le(
             media_bytes,
             sample_rate=ability.sample_rate,
-            volume=float(self._attr_volume_level or 1.0),
+            volume=self._attr_volume_level,
         )
         _LOGGER.debug(
             "ffmpeg -> PCM s16le ok: %d bytes (sample_rate=%d)",

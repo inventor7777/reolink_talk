@@ -5,6 +5,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.3.5]
 
+### Fixed
+
+- Resolve media sources through Home Assistant and read local files from the path it returns.
+- Honor zero software volume and keep legacy WebRTC entities during setup.
+
 ### Changed
 
 - `media_player.play_media` again completes only after the complete realtime

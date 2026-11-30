@@ -21,6 +21,7 @@ from homeassistant.components.media_player import (  # noqa: E402
 )
 from homeassistant.core import HomeAssistant  # noqa: E402
 from homeassistant.data_entry_flow import FlowResultType  # noqa: E402
+from homeassistant.helpers import entity_registry as er  # noqa: E402
 from pytest_homeassistant_custom_component.common import MockConfigEntry  # noqa: E402
 
 from custom_components.reolink_talk.const import DOMAIN  # noqa: E402
@@ -68,6 +69,10 @@ async def setup_integration(hass: HomeAssistant, enable_custom_integrations: Non
     entry = MockConfigEntry(domain=DOMAIN, title="Reolink Talk", data={}, options={})
     entry.add_to_hass(hass)
 
+    legacy_entity = er.async_get(hass).async_get_or_create(
+        MP_DOMAIN, "webrtc", "legacy_doorbell", suggested_object_id="reolink_deurbel_webrtc_old"
+    )
+
     # reolink_talk depends on the core "reolink" integration; keep it offline.
     with (
         patch("homeassistant.components.reolink.async_setup_entry", AsyncMock(return_value=True)),
@@ -80,6 +85,7 @@ async def setup_integration(hass: HomeAssistant, enable_custom_integrations: Non
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
+        assert er.async_get(hass).async_get(legacy_entity.entity_id) is not None
         yield entry
         # Unload while the reolink patches are still active, otherwise the
         # harness teardown runs the real reolink unload against the mock entry.
@@ -101,6 +107,62 @@ async def test_card_controls_are_accepted_by_ha(hass: HomeAssistant, setup_integ
     for service in ("media_play_pause", "media_play", "media_stop", "media_pause"):
         await hass.services.async_call(MP_DOMAIN, service, {"entity_id": ENTITY_ID}, blocking=True)
     assert hass.states.get(ENTITY_ID).state == "idle"
+
+
+@pytest.mark.parametrize(
+    ("directory_id", "filename"),
+    [
+        ("local", "Ring Doorbell Sound.opus"),
+        ("nas", "doorbells/Ring Doorbell Sound.opus"),
+    ],
+)
+async def test_play_media_reads_configured_local_file(
+    hass: HomeAssistant, setup_integration, monkeypatch, tmp_path, directory_id, filename
+):
+    monkeypatch.setitem(hass.config.media_dirs, directory_id, str(tmp_path))
+    media_file = tmp_path / filename
+    media_file.parent.mkdir(parents=True, exist_ok=True)
+    media_file.write_bytes(b"doorbell audio")
+
+    with patch("custom_components.reolink_talk.media_player.ReolinkTalkPlayer._play_bytes", AsyncMock()) as play:
+        await hass.services.async_call(
+            MP_DOMAIN,
+            "play_media",
+            {
+                "entity_id": ENTITY_ID,
+                "media_content_id": f"media-source://media_source/{directory_id}/{filename}",
+                "media_content_type": "music",
+            },
+            blocking=True,
+        )
+
+    play.assert_awaited_once()
+    assert play.await_args.args == (b"doorbell audio",)
+
+
+async def test_play_media_passes_entity_to_media_provider(hass: HomeAssistant, setup_integration):
+    from homeassistant.components.media_source.models import PlayMedia
+
+    media_id = "media-source://tts/example"
+    signed_url = "https://example.invalid/chime.mp3?authSig=existing"
+    with (
+        patch(
+            "homeassistant.components.media_source.async_resolve_media",
+            AsyncMock(return_value=PlayMedia(signed_url, "audio/mpeg")),
+        ) as resolve,
+        patch("custom_components.reolink_talk.media_player.fetch_bytes", AsyncMock(return_value=b"chime")) as fetch,
+        patch("custom_components.reolink_talk.media_player.ReolinkTalkPlayer._play_bytes", AsyncMock()) as play,
+    ):
+        await hass.services.async_call(
+            MP_DOMAIN,
+            "play_media",
+            {"entity_id": ENTITY_ID, "media_content_id": media_id, "media_content_type": "music"},
+            blocking=True,
+        )
+
+    resolve.assert_awaited_once_with(hass, media_id, ENTITY_ID)
+    fetch.assert_awaited_once_with(hass, signed_url)
+    play.assert_awaited_once()
 
 
 async def test_options_flow_opens(hass: HomeAssistant, setup_integration):
