@@ -3,6 +3,14 @@
 All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.8]
+
+### Fixed
+
+- Keep the talk session open for 800 ms past the scheduled end of playback
+  so cameras can drain buffered audio.
+  Stop and pause still interrupt the wait.
+
 ## [0.3.7]
 
 ### Fixed
