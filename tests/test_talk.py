@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from reolink_aio.baichuan import util as bc_util
 
 from custom_components.reolink_talk.talk import (
     BC_MESSAGE_CLASS_1464,
     TalkAbility,
     bcmedia_adpcm_packet,
+    ima_adpcm_encode_dvi_blocks,
     send_talk_binary,
     talk_binary_payload,
     talk_playback,
@@ -190,7 +193,7 @@ async def test_talk_playback_aborts_on_cancel(bc_modern):
 
     bc_modern._connection.send_without_wait = send_then_cancel
 
-    adpcm = b"\x00" * (BLOCK * 24)  # 24 blocks -> 6 payloads
+    adpcm = b"\x00" * (BLOCK * 6)
     await talk_playback(bc_modern, 0, adpcm, ABILITY, block_align=BLOCK, cancel=cancel)
 
     assert len(bc_modern._connection.sent_without_wait) == 1  # aborted after the first payload
@@ -198,14 +201,35 @@ async def test_talk_playback_aborts_on_cancel(bc_modern):
     assert 11 in [cmd for cmd, *_ in bc_modern.sent_cmds]
 
 
-async def test_talk_playback_streams_all_payloads_without_cancel(bc_modern):
-    adpcm = b"\x00" * (BLOCK * 8)  # 8 blocks -> 2 payloads
-    await talk_playback(bc_modern, 0, adpcm, ABILITY, block_align=BLOCK)
+async def test_talk_playback_sends_each_block_on_schedule(bc_modern, monkeypatch):
+    now = 0.0
+    send_times = []
+    original_send = bc_modern._connection.send_without_wait
 
-    assert len(bc_modern._connection.sent_without_wait) == 2
-    cmds = [cmd for cmd, *_ in bc_modern.sent_cmds]
-    assert 201 in cmds  # TalkConfig
-    assert 11 in cmds  # stop talk
+    async def send(data, cmd_id=None, timeout=5):
+        nonlocal now
+        send_times.append(now)
+        await original_send(data, cmd_id, timeout)
+        now += 0.010
+
+    async def sleep(delay):
+        nonlocal now
+        now += delay
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    bc_modern._connection.send_without_wait = send
+
+    adpcm = bytes(BLOCK * 3)
+    await talk_playback(bc_modern, 0, adpcm, ABILITY)
+
+    frame_duration = 1025 / 16000
+    assert send_times == pytest.approx([0, frame_duration, 2 * frame_duration])
+    assert now == pytest.approx(3 * frame_duration)
+    frames = bc_modern._connection.sent_without_wait
+    assert len(frames) == 3
+    assert all(frame.endswith(bcmedia_adpcm_packet(bytes(BLOCK))) for frame, _ in frames)
+    assert [cmd for cmd, *_ in bc_modern.sent_cmds] == [201, 11]
 
 
 async def test_talk_playback_cancel_set_upfront_sends_nothing(bc_modern):
@@ -219,6 +243,20 @@ async def test_talk_playback_cancel_set_upfront_sends_nothing(bc_modern):
     assert 11 in [cmd for cmd, *_ in bc_modern.sent_cmds]
 
 
+def test_adpcm_block_header_uses_first_pcm_sample_of_each_block():
+    # An 8-byte block stores its initial sample and eight 4-bit deltas.
+    pcm = b"\x00\x00" * 9 + b"\x34\x12"
+    encoded = ima_adpcm_encode_dvi_blocks(pcm, full_block_size=8)
+    assert encoded[:8] == bytes(8)
+    assert len(encoded) == 16
+    assert encoded[8:12] == b"\x34\x12\x00\x00"
+
+
+def test_bcmedia_adpcm_frame_matches_official_gateway():
+    block = bytes(BLOCK)
+    assert bcmedia_adpcm_packet(block) == bytes.fromhex("303177620802080200010200") + block
+
+
 def test_talk_binary_payload_grouping():
     """AES payload prep: 9 blocks are grouped [4, 4, 1], all bytes."""
     full_block_size = 8
@@ -229,7 +267,7 @@ def test_talk_binary_payload_grouping():
     assert [count for _, count in payloads] == [4, 4, 1]
     for payload, count in payloads:
         assert isinstance(payload, bytes)
-        # each block is wrapped: 12-byte BcMedia header + block (+ padding to 8)
+        # Each block is wrapped with its own 12-byte header.
         expected_packet = len(bcmedia_adpcm_packet(adpcm[:full_block_size]))
         assert len(payload) == expected_packet * count
 

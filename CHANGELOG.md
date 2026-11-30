@@ -3,6 +3,14 @@
 All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.6]
+
+### Fixed
+
+- Match the official Reolink gateway's talk-frame header and send one ADPCM block per write.
+- Use monotonic playback deadlines so transport delays do not accumulate between blocks.
+- Start each ADPCM block with its own initial PCM sample.
+
 ## [0.3.5]
 
 ### Fixed
