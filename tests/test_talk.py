@@ -9,6 +9,7 @@ passing the Extension XML as str to Baichuan._aes_encrypt).
 from __future__ import annotations
 
 import asyncio
+import struct
 
 import pytest
 
@@ -223,7 +224,7 @@ async def test_talk_playback_sends_each_block_on_schedule(bc_modern, monkeypatch
     adpcm = bytes(BLOCK * 3)
     await talk_playback(bc_modern, 0, adpcm, ABILITY)
 
-    frame_duration = 1025 / 16000
+    frame_duration = 1024 / 16000
     assert send_times == pytest.approx([0, frame_duration, 2 * frame_duration])
     assert now == pytest.approx(3 * frame_duration)
     frames = bc_modern._connection.sent_without_wait
@@ -243,13 +244,13 @@ async def test_talk_playback_cancel_set_upfront_sends_nothing(bc_modern):
     assert 11 in [cmd for cmd, *_ in bc_modern.sent_cmds]
 
 
-def test_adpcm_block_header_uses_first_pcm_sample_of_each_block():
-    # An 8-byte block stores its initial sample and eight 4-bit deltas.
-    pcm = b"\x00\x00" * 9 + b"\x34\x12"
+def test_adpcm_talk_blocks_pack_high_nibble_first_and_carry_state():
+    pcm = struct.pack("<10h", 1000, -1000, 500, -500, 100, -100, 50, -50, 1000, -1000)
     encoded = ima_adpcm_encode_dvi_blocks(pcm, full_block_size=8)
-    assert encoded[:8] == bytes(8)
-    assert len(encoded) == 16
-    assert encoded[8:12] == b"\x34\x12\x00\x00"
+
+    # The second header carries predictor -67 and step index 31 from block one.
+    # Its remaining samples are encoded as silence to fill the final block.
+    assert encoded == bytes.fromhex("000000007f7f4b3b bdff1f007f280808")
 
 
 def test_bcmedia_adpcm_frame_matches_official_gateway():

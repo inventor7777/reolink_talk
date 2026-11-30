@@ -445,39 +445,31 @@ def _ima_encode_nibble(sample: int, predictor: int, step_index: int) -> tuple[in
 
 
 def ima_adpcm_encode_dvi_blocks(pcm_s16le: bytes, *, full_block_size: int) -> bytes:
-    """Encode PCM s16le into DVI-4 ADPCM blocks.
+    """Encode PCM s16le into the official Reolink talk ADPCM layout.
 
-    Block layout expected by neolink talk:
-    - 2 bytes: initial predictor sample (i16 LE)
-    - 1 byte: step index
-    - 1 byte: reserved (0)
-    - (full_block_size - 4) bytes: packed nibbles, 2 samples per byte
+    Each block stores the starting decoder state as a little-endian predictor,
+    step index, and reserved byte. All PCM samples are encoded as deltas, with
+    the earlier sample in the high nibble.
     """
     if full_block_size < 8:
         raise ValueError("full_block_size too small")
     if len(pcm_s16le) % 2 != 0:
         raise ValueError("PCM length must be even (s16le)")
 
-    payload_bytes = full_block_size - 4
-    payload_samples = payload_bytes * 2
-
-    samples_per_block = payload_samples + 1
+    samples_per_block = (full_block_size - 4) * 2
     samples = struct.unpack(f"<{len(pcm_s16le) // 2}h", pcm_s16le)
-    step_index = 0
+    predictor = step_index = 0
     out = bytearray()
 
     for start in range(0, len(samples), samples_per_block):
-        # A DVI block starts with its first PCM sample. Only the index
-        # carries over from the preceding block.
-        predictor = samples[start]
         out.extend(struct.pack("<hBB", predictor, step_index, 0))
 
-        for pos in range(start + 1, start + samples_per_block, 2):
+        for pos in range(start, start + samples_per_block, 2):
             first = samples[pos] if pos < len(samples) else 0
             second = samples[pos + 1] if pos + 1 < len(samples) else 0
-            low, predictor, step_index = _ima_encode_nibble(first, predictor, step_index)
-            high, predictor, step_index = _ima_encode_nibble(second, predictor, step_index)
-            out.append(low | (high << 4))
+            high, predictor, step_index = _ima_encode_nibble(first, predictor, step_index)
+            low, predictor, step_index = _ima_encode_nibble(second, predictor, step_index)
+            out.append((high << 4) | low)
 
     return bytes(out)
 
@@ -709,7 +701,7 @@ async def talk_playback(
     full_block_size = block_align or (ability.length_per_encoder // 2) + 4
     # The Reolink CLI sends a single ADPCM block per talk frame.
     payloads = talk_binary_payload(adpcm_bytes, full_block_size, blocks_per_payload=1)
-    block_seconds = ((full_block_size - 4) * 2 + 1) / ability.sample_rate
+    block_seconds = ((full_block_size - 4) * 2) / ability.sample_rate
     _LOGGER.debug(
         "Talk configured: enc=%s, sending %d payloads (%d ADPCM bytes, block=%d)",
         getattr(enc_used, "value", str(enc_used)),
