@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.10]
+
+### Fixed
+
+- Stream 200 ms of silence before audible samples so the first packets can warm up the speaker.
+
 ## [0.3.9]
 
 ### Fixed

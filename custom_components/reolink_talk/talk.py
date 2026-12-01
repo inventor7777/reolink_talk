@@ -710,21 +710,9 @@ async def talk_playback(
         full_block_size,
     )
 
-    async def _wait_or_cancel(delay: float) -> None:
-        if cancel is None:
-            await asyncio.sleep(delay)
-        else:
-            try:
-                await asyncio.wait_for(cancel.wait(), timeout=delay)
-            except TimeoutError:
-                pass
-
     loop = asyncio.get_running_loop()
+    deadline = loop.time()
     try:
-        if payloads:
-            # The camera speaker needs time to start after accepting TalkConfig.
-            await _wait_or_cancel(0.2)
-        deadline = loop.time()
         for index, (payload, _) in enumerate(payloads):
             if cancel is not None and cancel.is_set():
                 _LOGGER.debug("Talk playback aborted after %d/%d payloads", index, len(payloads))
@@ -737,8 +725,15 @@ async def talk_playback(
             if index == len(payloads) - 1:
                 # Give the camera time to play buffered audio before sending TalkStop.
                 delay = max(0.0, delay) + 0.8
-            if delay > 0:
-                await _wait_or_cancel(delay)
+            if delay <= 0:
+                continue
+            if cancel is None:
+                await asyncio.sleep(delay)
+            else:
+                try:
+                    await asyncio.wait_for(cancel.wait(), timeout=delay)
+                except TimeoutError:
+                    pass
     finally:
         try:
             await bc.send(cmd_id=11, channel=channel, enc_type=enc_used)

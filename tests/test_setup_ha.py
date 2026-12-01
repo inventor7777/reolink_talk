@@ -9,6 +9,7 @@ service registration/validation) that pure mocks cannot see.
 from __future__ import annotations
 
 import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -25,7 +26,7 @@ from homeassistant.helpers import entity_registry as er  # noqa: E402
 from pytest_homeassistant_custom_component.common import MockConfigEntry  # noqa: E402
 
 from custom_components.reolink_talk.const import DOMAIN  # noqa: E402
-from custom_components.reolink_talk.talk import TalkAbility  # noqa: E402
+from custom_components.reolink_talk.talk import TalkAbility, ima_adpcm_encode_dvi_blocks  # noqa: E402
 
 ENTITY_ID = "media_player.reolink_talk_ausfahrt"
 ABILITY = TalkAbility(
@@ -138,6 +139,30 @@ async def test_play_media_reads_configured_local_file(
 
     play.assert_awaited_once()
     assert play.await_args.args == (b"doorbell audio",)
+
+
+async def test_play_media_sends_200_ms_of_silence_before_audio(hass: HomeAssistant, setup_integration):
+    player_module = "custom_components.reolink_talk.media_player"
+    media_url = "https://example.invalid/chime.wav"
+    pcm = b"\x34\x12" * 1024
+    baichuan = SimpleNamespace(login=AsyncMock())
+
+    with (
+        patch(f"{player_module}.ReolinkTalkPlayer._get_talk_host", return_value=SimpleNamespace(baichuan=baichuan)),
+        patch(f"{player_module}.fetch_bytes", AsyncMock(return_value=b"chime")),
+        patch(f"{player_module}.ffmpeg_to_pcm_s16le", AsyncMock(return_value=pcm)),
+        patch(f"{player_module}.talk_playback", AsyncMock()) as play,
+    ):
+        await hass.services.async_call(
+            MP_DOMAIN,
+            "play_media",
+            {"entity_id": ENTITY_ID, "media_content_id": media_url, "media_content_type": "music"},
+            blocking=True,
+        )
+
+    play.assert_awaited_once()
+    expected = ima_adpcm_encode_dvi_blocks(bytes(6400) + pcm, full_block_size=516)
+    assert play.await_args.args == (baichuan, 0, expected, ABILITY)
 
 
 async def test_play_media_passes_entity_to_media_provider(hass: HomeAssistant, setup_integration):
