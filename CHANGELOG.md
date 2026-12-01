@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.9]
+
+### Fixed
+
+- Give the camera speaker 200 ms after talk session setup before sending audio.
+
 ## [0.3.8]
 
 ### Fixed
