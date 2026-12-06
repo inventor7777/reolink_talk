@@ -700,7 +700,7 @@ async def talk_playback(
     *,
     block_align: int | None = None,
     cancel: asyncio.Event | None = None,
-    on_started: Callable[[], None] | None = None,
+    on_block_sent: Callable[[], None] | None = None,
 ) -> None:
     from reolink_aio.exceptions import ApiError
     from reolink_aio.baichuan import util as bc_util
@@ -816,16 +816,26 @@ async def talk_playback(
             # Use a monotonic deadline so scheduling delays do not accumulate.
             deadline = max(deadline + block_seconds, loop.time())
             await send_talk_binary(bc, channel, bcmedia_adpcm_packet(block), enc_type=enc_used)
-            if not sent and on_started is not None:
-                on_started()
+            if on_block_sent is not None:
+                on_block_sent()
             sent = True
             await wait(deadline - loop.time())
         if sent and (cancel is None or not cancel.is_set()):
             # Give the camera time to play buffered audio before TalkStop.
             await wait(0.8)
     finally:
+        async def stop_talk() -> None:
+            try:
+                await bc.send(cmd_id=11, channel=channel, enc_type=enc_used)
+            except Exception:
+                # Best-effort stop; do not mask the primary exception.
+                pass
+
+        # A pause can arrive while a naturally ending segment is already closing.
+        # Keep exclusive camera access until the Stop command finishes.
+        stop = asyncio.create_task(stop_talk())
         try:
-            await bc.send(cmd_id=11, channel=channel, enc_type=enc_used)
-        except Exception:
-            # Best-effort stop; do not mask the primary exception.
-            pass
+            await asyncio.shield(stop)
+        except asyncio.CancelledError:
+            await stop
+            raise

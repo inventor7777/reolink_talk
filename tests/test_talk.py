@@ -332,3 +332,29 @@ async def test_stream_adpcm_applies_new_volume_to_the_next_block():
     expected = bytes(2048) + pcm[:2048] + struct.pack("<1024h", *([1250, -1500] * 512))
     assert lead_in + first + second == ima_adpcm_encode_dvi_blocks(expected, full_block_size=BLOCK)
     assert [block async for block in blocks] == []
+
+
+async def test_cancelling_during_talk_stop_still_releases_camera(bc_modern):
+    closing = asyncio.Event()
+    finish = asyncio.Event()
+    original_send = bc_modern.send
+
+    async def send(*, cmd_id, **kwargs):
+        if cmd_id == 11:
+            closing.set()
+            await finish.wait()
+        return await original_send(cmd_id=cmd_id, **kwargs)
+
+    bc_modern.send = send
+    playback = asyncio.create_task(talk_playback(bc_modern, 0, b"", ABILITY))
+    try:
+        await asyncio.wait_for(closing.wait(), timeout=1)
+        playback.cancel()
+        await asyncio.sleep(0)
+        assert not playback.done()
+    finally:
+        finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(playback, timeout=1)
+
+    assert [cmd for cmd, *_ in bc_modern.sent_cmds] == [201, 11]
