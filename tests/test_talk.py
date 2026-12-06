@@ -21,6 +21,7 @@ from custom_components.reolink_talk.talk import (
     bcmedia_adpcm_packet,
     ima_adpcm_encode_dvi_blocks,
     send_talk_binary,
+    stream_adpcm,
     talk_binary_payload,
     talk_playback,
 )
@@ -299,3 +300,16 @@ def test_talk_binary_payload_drops_incomplete_trailing_block():
     adpcm = b"\x01" * (full_block_size * 2 + 3)  # 2 full blocks + 3 stray bytes
     payloads = talk_binary_payload(adpcm, full_block_size)
     assert [count for _, count in payloads] == [2]
+
+
+async def test_stream_adpcm_matches_finite_encoder_across_chunks():
+    pcm = struct.pack("<3001h", *(2500 if i % 11 else -3000 for i in range(3001)))
+    reader = asyncio.StreamReader()
+    reader.feed_data(pcm[:101])
+    reader.feed_data(pcm[101:])
+    reader.feed_eof()
+
+    blocks = [block async for block in stream_adpcm(reader, full_block_size=BLOCK, sample_rate=16000)]
+
+    assert all(len(block) == BLOCK for block in blocks)
+    assert b"".join(blocks) == ima_adpcm_encode_dvi_blocks(bytes(6400) + pcm, full_block_size=BLOCK)

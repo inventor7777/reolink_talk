@@ -8,7 +8,10 @@ service registration/validation) that pure mocks cannot see.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import shutil
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -20,9 +23,10 @@ from homeassistant.components.media_player import (  # noqa: E402
     DOMAIN as MP_DOMAIN,
     MediaPlayerEntityFeature,
 )
-from homeassistant.core import HomeAssistant  # noqa: E402
+from homeassistant.core import HomeAssistant, callback  # noqa: E402
 from homeassistant.data_entry_flow import FlowResultType  # noqa: E402
 from homeassistant.helpers import entity_registry as er  # noqa: E402
+from homeassistant.helpers.event import async_track_state_change_event  # noqa: E402
 from pytest_homeassistant_custom_component.common import MockConfigEntry  # noqa: E402
 
 from custom_components.reolink_talk.const import DOMAIN  # noqa: E402
@@ -156,7 +160,7 @@ async def test_play_media_sends_200_ms_of_silence_before_audio(hass: HomeAssista
         await hass.services.async_call(
             MP_DOMAIN,
             "play_media",
-            {"entity_id": ENTITY_ID, "media_content_id": media_url, "media_content_type": "music"},
+            {"entity_id": ENTITY_ID, "media_content_id": media_url, "media_content_type": "music", "announce": True},
             blocking=True,
         )
 
@@ -208,3 +212,79 @@ async def test_no_ha_deprecation_warnings(hass: HomeAssistant, setup_integration
         and any(m in rec.getMessage().lower() for m in markers)
     ]
     assert not offenders, "\n".join(offenders)
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="requires FFmpeg")
+async def test_http_music_plays_before_eof_and_stop_interrupts_stream(hass: HomeAssistant, setup_integration):
+    ffmpeg = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "sine=d=2", "-f", "mp3", "pipe:1",
+        stdout=asyncio.subprocess.PIPE,
+    )
+    mp3, _ = await ffmpeg.communicate()
+    assert ffmpeg.returncode == 0
+    close_http = asyncio.Event()
+
+    async def chunks(size):
+        for offset in range(0, len(mp3), size):
+            yield mp3[offset : offset + size]
+        await close_http.wait()
+
+    @asynccontextmanager
+    async def get_stream(*args, **kwargs):
+        yield SimpleNamespace(
+            content=SimpleNamespace(iter_chunked=chunks),
+            raise_for_status=lambda: None,
+        )
+
+    first_frame = asyncio.Event()
+    stopped = asyncio.Event()
+    idle = asyncio.Event()
+
+    @callback
+    def state_changed(event):
+        if (new_state := event.data["new_state"]) is not None and new_state.state == "idle":
+            idle.set()
+
+    unsubscribe = async_track_state_change_event(hass, [ENTITY_ID], state_changed)
+
+    async def send_command(*, cmd_id, **kwargs):
+        if cmd_id == 11:
+            stopped.set()
+
+    bc = SimpleNamespace(send=send_command)
+    try:
+        with (
+            patch(
+                "custom_components.reolink_talk.talk.async_get_clientsession",
+                return_value=SimpleNamespace(get=get_stream),
+            ),
+            patch(
+                "custom_components.reolink_talk.media_player.ReolinkTalkPlayer._talk_connection",
+                AsyncMock(return_value=(bc, ABILITY)),
+            ),
+            patch(
+                "custom_components.reolink_talk.talk.send_talk_binary",
+                AsyncMock(side_effect=lambda *args, **kwargs: first_frame.set()),
+            ),
+        ):
+            await asyncio.wait_for(hass.services.async_call(
+                MP_DOMAIN,
+                "play_media",
+                {
+                    "entity_id": ENTITY_ID,
+                    "media_content_id": "http://ma.example.test/flow.mp3",
+                    "media_content_type": "music",
+                    "enqueue": "replace",
+                },
+                blocking=True,
+            ), timeout=1)
+            await asyncio.wait_for(first_frame.wait(), timeout=3)
+            assert hass.states.get(ENTITY_ID).state == "playing"
+            assert not close_http.is_set()
+
+            await hass.services.async_call(MP_DOMAIN, "media_stop", {"entity_id": ENTITY_ID}, blocking=True)
+            await asyncio.wait_for(stopped.wait(), timeout=1)
+            await asyncio.wait_for(idle.wait(), timeout=1)
+    finally:
+        unsubscribe()
+        close_http.set()

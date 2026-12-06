@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import aclosing
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from homeassistant.components.media_player import (
     MediaPlayerDeviceClass,
@@ -15,7 +17,15 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import CONF_CHANNEL, CONF_REOLINK_ENTRY_IDS, DEFAULT_CHANNEL, DOMAIN
-from .talk import ffmpeg_to_pcm_s16le, fetch_bytes, ima_adpcm_encode_dvi_blocks, parse_talk_ability, talk_playback
+from .talk import (
+    ffmpeg_to_pcm_s16le,
+    fetch_bytes,
+    ima_adpcm_encode_dvi_blocks,
+    parse_talk_ability,
+    stream_adpcm,
+    stream_pcm,
+    talk_playback,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -107,6 +117,7 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
         self._last_ability = None
         # Set while an announcement is streaming; setting it aborts playback.
         self._cancel_playback: asyncio.Event | None = None
+        self._stream_task: asyncio.Task[None] | None = None
         # Keep the Baichuan connection warm after the startup capability probe.
         # Creating and logging into a new Host for every short announcement was
         # a significant part of the audible start delay.
@@ -195,7 +206,15 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
                     pass
 
     async def async_play_media(self, media_type: str, media_id: str, **kwargs) -> None:
-        """Play an announcement and return after its realtime stream completes."""
+        """Start HTTP music in the background or play a finite announcement."""
+        self._cancel_stream()
+        if self._unloading:
+            return
+        if media_type == "music" and not kwargs.get("announce") and urlsplit(media_id).scheme in ("http", "https"):
+            self._stream_task = self.hass.async_create_background_task(
+                self._play_http_stream(media_id), f"{self.entity_id} stream"
+            )
+            return
         async with self._lock:
             if self._unloading:
                 return
@@ -212,12 +231,66 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
                 self._attr_state = MediaPlayerState.IDLE
                 self.async_write_ha_state()
 
+    def _cancel_stream(self) -> None:
+        task, self._stream_task = self._stream_task, None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _set_state(self, state: MediaPlayerState) -> None:
+        self._attr_state = state
+        self.async_write_ha_state()
+
+    async def _play_http_stream(self, url: str) -> None:
+        from homeassistant.components.media_player import async_process_play_media_url
+
+        try:
+            async with self._lock:
+                self._set_state(MediaPlayerState.BUFFERING)
+                try:
+                    bc, ability = await self._talk_connection()
+                    block_size = (ability.length_per_encoder // 2) + 4
+                    async with stream_pcm(
+                        self.hass,
+                        async_process_play_media_url(self.hass, url),
+                        sample_rate=ability.sample_rate,
+                        volume=self._attr_volume_level,
+                    ) as pcm, aclosing(
+                        stream_adpcm(pcm, full_block_size=block_size, sample_rate=ability.sample_rate)
+                    ) as blocks:
+                        # Wait for decoded audio before opening the camera's talk session.
+                        first = await anext(blocks, None)
+                        if first is None:
+                            return
+
+                        async def audio_blocks():
+                            yield first
+                            async for block in blocks:
+                                yield block
+
+                        await talk_playback(
+                            bc,
+                            self._target.channel,
+                            audio_blocks(),
+                            ability,
+                            block_align=block_size,
+                            on_started=lambda: self._set_state(MediaPlayerState.PLAYING),
+                        )
+                finally:
+                    self._set_state(MediaPlayerState.IDLE)
+        except Exception as err:
+            # Request exceptions can include the stream URL and its credentials.
+            _LOGGER.warning("Music stream failed on %s (%s)", self.entity_id, type(err).__name__)
+        finally:
+            if self._stream_task is asyncio.current_task():
+                self._stream_task = None
+
     async def async_media_stop(self) -> None:
         """Abort a running announcement.
 
         Deliberately does not take self._lock: async_play_media holds it for
         the whole announcement, so waiting for it here would deadlock.
         """
+        self._cancel_stream()
         cancel = self._cancel_playback
         if cancel is None:
             _LOGGER.debug("media_stop: nothing playing on %s", self.entity_id)
@@ -276,15 +349,7 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
         # Size only — media URLs can embed auth tokens, never log them.
         _LOGGER.debug("Media resolved: %d bytes", len(media_bytes))
 
-        # The Host is pre-warmed by _probe_ability() during entity setup and
-        # deliberately stays connected between announcements. A short local
-        # sound must not pay a full Baichuan login/connection round-trip.
-        host = self._get_talk_host()
-        bc = host.baichuan
-        await bc.login()
-        ability = await self._probe_ability()
-        if ability.audio_type.lower() != "adpcm":
-            raise RuntimeError(f"Unsupported Reolink talk audioType={ability.audio_type}")
+        bc, ability = await self._talk_connection()
 
         # 2) Transcode input -> PCM -> DVI-4 ADPCM blocks.
         #
@@ -324,6 +389,17 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
             block_align=full_block_size,
             cancel=cancel,
         )
+
+    async def _talk_connection(self):
+        # The Host is pre-warmed by _probe_ability() during entity setup and
+        # deliberately stays connected between announcements. A short local
+        # sound must not pay a full Baichuan login/connection round-trip.
+        bc = self._get_talk_host().baichuan
+        await bc.login()
+        ability = await self._probe_ability()
+        if ability.audio_type.lower() != "adpcm":
+            raise RuntimeError(f"Unsupported Reolink talk audioType={ability.audio_type}")
+        return bc, ability
 
     async def _probe_ability(self, *, timeout_s: float = 5.0):
         # Cache within the entity instance to avoid extra round-trips.
