@@ -409,6 +409,7 @@ def _pcm_command(sample_rate: int, volume: float, *, stream: bool = False) -> li
         "pipe:1",
     ]
 
+
 @asynccontextmanager
 async def stream_pcm(hass: HomeAssistant, url: str, *, sample_rate: int):
     """Feed HTTP audio into FFmpeg with backpressure and yield its PCM reader."""
@@ -516,9 +517,7 @@ def ima_adpcm_encode_dvi_blocks(pcm_s16le: bytes, *, full_block_size: int) -> by
     return bytes(out)
 
 
-def _encode_dvi_block(
-    pcm: bytes, predictor: int, step_index: int, *, volume: float = 1.0
-) -> tuple[bytes, int, int]:
+def _encode_dvi_block(pcm: bytes, predictor: int, step_index: int, *, volume: float = 1.0) -> tuple[bytes, int, int]:
     block = bytearray(struct.pack("<hBB", predictor, step_index, 0))
     pairs = struct.iter_unpack("<hh", pcm)
     samples = pairs if volume == 1.0 else ((int(a * volume), int(b * volume)) for a, b in pairs)
@@ -824,6 +823,7 @@ async def talk_playback(
             # Give the camera time to play buffered audio before TalkStop.
             await wait(0.8)
     finally:
+
         async def stop_talk() -> None:
             try:
                 await bc.send(cmd_id=11, channel=channel, enc_type=enc_used)

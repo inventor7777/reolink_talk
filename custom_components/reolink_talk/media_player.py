@@ -297,18 +297,21 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
             async with self._lock:
                 bc, ability = await self._talk_connection()
             block_size = (ability.length_per_encoder // 2) + 4
-            async with stream_pcm(
-                self.hass,
-                async_process_play_media_url(self.hass, url),
-                sample_rate=ability.sample_rate,
-            ) as pcm, aclosing(
-                stream_adpcm(
-                    pcm,
-                    full_block_size=block_size,
+            async with (
+                stream_pcm(
+                    self.hass,
+                    async_process_play_media_url(self.hass, url),
                     sample_rate=ability.sample_rate,
-                    get_volume=lambda: self._attr_volume_level,
-                )
-            ) as blocks:
+                ) as pcm,
+                aclosing(
+                    stream_adpcm(
+                        pcm,
+                        full_block_size=block_size,
+                        sample_rate=ability.sample_rate,
+                        get_volume=lambda: self._attr_volume_level,
+                    )
+                ) as blocks,
+            ):
                 # Shield the one in-flight read so a camera interruption preserves
                 # the decoder and the next unsent block.
                 pending: asyncio.Task[bytes | None] | None = None

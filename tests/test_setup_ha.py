@@ -218,7 +218,16 @@ async def test_no_ha_deprecation_warnings(hass: HomeAssistant, setup_integration
 @pytest.mark.parametrize("stop_case", ["music", "announcement", "replacement"])
 async def test_http_music_can_pause_announce_resume_and_stop(hass: HomeAssistant, setup_integration, stop_case):
     ffmpeg = await asyncio.create_subprocess_exec(
-        "ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "sine=d=10", "-f", "mp3", "pipe:1",
+        "ffmpeg",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=d=10",
+        "-f",
+        "mp3",
+        "pipe:1",
         stdout=asyncio.subprocess.PIPE,
     )
     mp3, _ = await ffmpeg.communicate()
@@ -300,47 +309,66 @@ async def test_http_music_can_pause_announce_resume_and_stop(hass: HomeAssistant
                 AsyncMock(side_effect=lambda *args, **kwargs: first_frame.set()),
             ),
         ):
+
             async def start_music():
-                await asyncio.wait_for(hass.services.async_call(
-                    MP_DOMAIN,
-                    "play_media",
-                    {
-                        "entity_id": ENTITY_ID,
-                        "media_content_id": "http://ma.example.test/flow.mp3",
-                        "media_content_type": "music",
-                        "enqueue": "replace",
-                    },
-                    blocking=True,
-                ), timeout=1)
+                await asyncio.wait_for(
+                    hass.services.async_call(
+                        MP_DOMAIN,
+                        "play_media",
+                        {
+                            "entity_id": ENTITY_ID,
+                            "media_content_id": "http://ma.example.test/flow.mp3",
+                            "media_content_type": "music",
+                            "enqueue": "replace",
+                        },
+                        blocking=True,
+                    ),
+                    timeout=1,
+                )
 
             await start_music()
             await asyncio.wait_for(first_frame.wait(), timeout=3)
             assert hass.states.get(ENTITY_ID).state == "playing"
-            await asyncio.wait_for(hass.services.async_call(
-                MP_DOMAIN, "volume_set", {"entity_id": ENTITY_ID, "volume_level": 0.5}, blocking=True,
-            ), timeout=1)
+            await asyncio.wait_for(
+                hass.services.async_call(
+                    MP_DOMAIN,
+                    "volume_set",
+                    {"entity_id": ENTITY_ID, "volume_level": 0.5},
+                    blocking=True,
+                ),
+                timeout=1,
+            )
             camera_http.set_volume.assert_awaited_once_with(0, volume_speak=50)
             assert hass.states.get(ENTITY_ID).attributes["volume_level"] == 0.5
             assert hass.states.get(ENTITY_ID).state == "playing"
             assert not close_http.is_set()
 
             async def control(service):
-                await asyncio.wait_for(hass.services.async_call(
-                    MP_DOMAIN, service, {"entity_id": ENTITY_ID}, blocking=True,
-                ), timeout=2)
+                await asyncio.wait_for(
+                    hass.services.async_call(
+                        MP_DOMAIN,
+                        service,
+                        {"entity_id": ENTITY_ID},
+                        blocking=True,
+                    ),
+                    timeout=2,
+                )
 
             async def announce():
-                await asyncio.wait_for(hass.services.async_call(
-                    MP_DOMAIN,
-                    "play_media",
-                    {
-                        "entity_id": ENTITY_ID,
-                        "media_content_id": "http://ma.example.test/announcement.mp3",
-                        "media_content_type": "music",
-                        "announce": True,
-                    },
-                    blocking=True,
-                ), timeout=2)
+                await asyncio.wait_for(
+                    hass.services.async_call(
+                        MP_DOMAIN,
+                        "play_media",
+                        {
+                            "entity_id": ENTITY_ID,
+                            "media_content_id": "http://ma.example.test/announcement.mp3",
+                            "media_content_type": "music",
+                            "announce": True,
+                        },
+                        blocking=True,
+                    ),
+                    timeout=2,
+                )
 
             await control("media_pause")
             await asyncio.wait_for(stopped.wait(), timeout=1)
@@ -391,7 +419,9 @@ async def test_http_music_can_pause_announce_resume_and_stop(hass: HomeAssistant
             await asyncio.wait_for(stopped.wait(), timeout=1)
             await asyncio.wait_for(idle.wait(), timeout=1)
             assert closed.is_set()
-            assert clip_states == (["paused", "playing", "playing"] if stop_case == "announcement" else ["paused", "playing"])
+            assert clip_states == (
+                ["paused", "playing", "playing"] if stop_case == "announcement" else ["paused", "playing"]
+            )
 
             first_frame.clear()
             await control("media_play")

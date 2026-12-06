@@ -309,7 +309,9 @@ async def test_stream_adpcm_matches_finite_encoder_across_chunks():
     reader.feed_data(pcm[101:])
     reader.feed_eof()
 
-    blocks = [block async for block in stream_adpcm(reader, full_block_size=BLOCK, sample_rate=16000, get_volume=lambda: 1.0)]
+    blocks = [
+        block async for block in stream_adpcm(reader, full_block_size=BLOCK, sample_rate=16000, get_volume=lambda: 1.0)
+    ]
 
     assert all(len(block) == BLOCK for block in blocks)
     assert b"".join(blocks) == ima_adpcm_encode_dvi_blocks(bytes(6400) + pcm, full_block_size=BLOCK)
