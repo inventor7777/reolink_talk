@@ -114,6 +114,7 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
         self._attr_unique_id = f"{DOMAIN}:{reolink_entry_id}:{target.channel}"
         self._attr_volume_level = 1.0
         self._lock = asyncio.Lock()
+        self._volume_lock = asyncio.Lock()
         self._last_ability = None
         # Set while an announcement is streaming; setting it aborts playback.
         self._cancel_playback: asyncio.Event | None = None
@@ -174,11 +175,10 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
         self.async_write_ha_state()
 
         # Best-effort: some models expose "speak volume" control via the Reolink API,
-        # others do not. Regardless, we still keep a software volume (used during
-        # ffmpeg transcoding) so the slider always works.
+        # others do not. Software gain is also applied to the audio we send.
         vol_0_100 = int(round(volume * 100))
 
-        async with self._lock:
+        async with self._volume_lock:
             host = Host(
                 host=self._target.host,
                 username=self._target.username,
@@ -253,9 +253,13 @@ class ReolinkTalkPlayer(MediaPlayerEntity):
                         self.hass,
                         async_process_play_media_url(self.hass, url),
                         sample_rate=ability.sample_rate,
-                        volume=self._attr_volume_level,
                     ) as pcm, aclosing(
-                        stream_adpcm(pcm, full_block_size=block_size, sample_rate=ability.sample_rate)
+                        stream_adpcm(
+                            pcm,
+                            full_block_size=block_size,
+                            sample_rate=ability.sample_rate,
+                            get_volume=lambda: self._attr_volume_level,
+                        )
                     ) as blocks:
                         # Wait for decoded audio before opening the camera's talk session.
                         first = await anext(blocks, None)

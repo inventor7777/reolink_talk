@@ -410,14 +410,14 @@ def _pcm_command(sample_rate: int, volume: float, *, stream: bool = False) -> li
     ]
 
 @asynccontextmanager
-async def stream_pcm(hass: HomeAssistant, url: str, *, sample_rate: int, volume: float):
+async def stream_pcm(hass: HomeAssistant, url: str, *, sample_rate: int):
     """Feed HTTP audio into FFmpeg with backpressure and yield its PCM reader."""
     session = async_get_clientsession(hass)
     timeout = ClientTimeout(total=None, connect=10, sock_read=20)
     async with session.get(url, allow_redirects=True, timeout=timeout) as response:
         response.raise_for_status()
         proc = await asyncio.create_subprocess_exec(
-            *_pcm_command(sample_rate, volume, stream=True),
+            *_pcm_command(sample_rate, 1.0, stream=True),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
@@ -516,9 +516,13 @@ def ima_adpcm_encode_dvi_blocks(pcm_s16le: bytes, *, full_block_size: int) -> by
     return bytes(out)
 
 
-def _encode_dvi_block(pcm: bytes, predictor: int, step_index: int) -> tuple[bytes, int, int]:
+def _encode_dvi_block(
+    pcm: bytes, predictor: int, step_index: int, *, volume: float = 1.0
+) -> tuple[bytes, int, int]:
     block = bytearray(struct.pack("<hBB", predictor, step_index, 0))
-    for first, second in struct.iter_unpack("<hh", pcm):
+    pairs = struct.iter_unpack("<hh", pcm)
+    samples = pairs if volume == 1.0 else ((int(a * volume), int(b * volume)) for a, b in pairs)
+    for first, second in samples:
         high, predictor, step_index = _ima_encode_nibble(first, predictor, step_index)
         low, predictor, step_index = _ima_encode_nibble(second, predictor, step_index)
         block.append((high << 4) | low)
@@ -526,7 +530,11 @@ def _encode_dvi_block(pcm: bytes, predictor: int, step_index: int) -> tuple[byte
 
 
 async def stream_adpcm(
-    pcm: asyncio.StreamReader, *, full_block_size: int, sample_rate: int
+    pcm: asyncio.StreamReader,
+    *,
+    full_block_size: int,
+    sample_rate: int,
+    get_volume: Callable[[], float],
 ) -> AsyncIterator[bytes]:
     """Encode one block at a time, preserving the predictor across the stream."""
     pcm_block_size = (full_block_size - 4) * 4
@@ -545,7 +553,7 @@ async def stream_adpcm(
             pending.extend(data)
         samples = bytes(pending[:pcm_block_size]).ljust(pcm_block_size, b"\0")
         del pending[:pcm_block_size]
-        block, predictor, step_index = _encode_dvi_block(samples, predictor, step_index)
+        block, predictor, step_index = _encode_dvi_block(samples, predictor, step_index, volume=get_volume())
         yield block
         if not pending:
             pending.extend(await pcm.read(pcm_block_size))

@@ -252,8 +252,10 @@ async def test_http_music_plays_before_eof_and_stop_interrupts_stream(hass: Home
             stopped.set()
 
     bc = SimpleNamespace(send=send_command)
+    camera_http = SimpleNamespace(login=AsyncMock(), set_volume=AsyncMock(), logout=AsyncMock())
     try:
         with (
+            patch("reolink_aio.api.Host", return_value=camera_http),
             patch(
                 "custom_components.reolink_talk.talk.async_get_clientsession",
                 return_value=SimpleNamespace(get=get_stream),
@@ -279,6 +281,12 @@ async def test_http_music_plays_before_eof_and_stop_interrupts_stream(hass: Home
                 blocking=True,
             ), timeout=1)
             await asyncio.wait_for(first_frame.wait(), timeout=3)
+            assert hass.states.get(ENTITY_ID).state == "playing"
+            await asyncio.wait_for(hass.services.async_call(
+                MP_DOMAIN, "volume_set", {"entity_id": ENTITY_ID, "volume_level": 0.5}, blocking=True,
+            ), timeout=1)
+            camera_http.set_volume.assert_awaited_once_with(0, volume_speak=50)
+            assert hass.states.get(ENTITY_ID).attributes["volume_level"] == 0.5
             assert hass.states.get(ENTITY_ID).state == "playing"
             assert not close_http.is_set()
 
